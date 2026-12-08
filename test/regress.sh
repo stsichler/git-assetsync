@@ -2998,6 +2998,7 @@ check "map --unset: pattern too" "$(git config --get-regexp 'assetsync\..*tool' 
 SN=$T/sortrel
 for d in rel20260101 rel20260501 rel20261022; do mkdir -p "$SN/$d"; printf '%s\n' $d > "$SN/$d/s.bin"; done
 touch -t 202601011200 "$SN/rel20261022/s.bin"; touch -t 202612011200 "$SN/rel20260501/s.bin"
+touch -t 202606011200 "$SN/rel20260101/s.bin"     # not today: that may be after 2026-12-01
 readonly_dir "$SN"
 check "map --sort name" "$(git assetsync source map acme/sorted "$SN" --sort name | sed 's/^.* (/(/')" "(sorted by name)"
 check "... in .git/config" "$(git config assetsync.https://github.com/acme/sorted.sort)" "name"
