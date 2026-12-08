@@ -66,6 +66,7 @@
 #   41. Current directory reached through a link: junction, subst drive, symlink
 #   42. Several asset patterns; a file takes all matching assets
 #   43. Without gh / glab: the APIs directly (urllib)
+#   44. git worktree: this repository a worktree
 #
 # Adding a test: put it into the section it belongs to, or add a new
 # section at the end that starts with 'section' and 'cd "$T"'.
@@ -4211,6 +4212,51 @@ printf 'note \033[2J end\n' > "$F/esc.md"
 release --title 'T\u001b]0;x\u0007' --notes "$F/esc.md" acme/esc v1 10 "$F/d1.txt"
 check "releases -v: control characters replaced" "$(asd source releases acme/esc -v | oneline)" \
   "v1  2026-10-10  T?]0;x?  (latest)     note ?[2J end "
+
+# =============================================================================
+section "44. git worktree: this repository a worktree"
+# =============================================================================
+cd "$T"
+asset wt.bin "wt 1"; release acme/wt v1 10 "$F/wt.bin"
+new_repo r44 && git worktree add -q ../r44-wt -b work 2>/dev/null && cd ../r44-wt
+quiet git assetsync add acme/wt wt.bin --asset wt.bin
+check "worktree: add stages" "$(git status --porcelain | oneline)" "A  .git-assetsync A  wt.bin "
+GD44=$(git rev-parse --absolute-git-dir)
+check "worktree: the proposal in its own git dir" \
+  "$(ls "$GD44" | grep -E '^(SQUASH|ASSETSYNC)_MSG$' | oneline)" "ASSETSYNC_MSG SQUASH_MSG "
+git commit -q --no-edit
+check "worktree: git commit there takes it" "$(git log -1 --format=%s | cut -c1-12)" "[assetsync] "
+asset wt.bin "wt 2"; release acme/wt v2 11 "$F/wt.bin"
+check "worktree: status" "$(st)" "P"
+pullc wt.bin
+check "worktree: pull" "$(cat wt.bin) $(st)" "wt 2 "
+check "the main worktree untouched" "$(git -C ../r44 status --porcelain) $(ls ../r44)" " "
+quiet git assetsync hooks install
+check "worktree: hooks in the repository's hooks dir, for all its worktrees" \
+  "$(cd ../r44 && git assetsync hooks | oneline)" "pre-push: installed post-merge: installed "
+quiet git assetsync source map https://github.com/acme/wt "$F"
+check "worktree: source map in the repository's config" \
+  "$(git -C ../r44 config --local --get-regexp '^assetsync\.' | lines)" "1"
+quiet git assetsync source map https://github.com/acme/wt --unset
+
+# Git LFS: the objects are in the repository's git dir, shared by its worktrees
+if git lfs version >/dev/null 2>&1; then
+  git lfs install --skip-repo >/dev/null 2>&1
+  printf '*.lfs filter=lfs diff=lfs merge=lfs -text\n' > .gitattributes
+  git add .gitattributes && git commit -qm lfs
+  printf 'bin\000ary 1\n' > "$F/w44.lfs"; release acme/w44 v1 10 "$F/w44.lfs"
+  addc acme/w44 w44.lfs --asset w44.lfs
+  check "worktree LFS: committed as pointer, the content in the working tree" \
+    "$(git cat-file -p HEAD:w44.lfs | head -1) $(sha w44.lfs)" \
+    "version https://git-lfs.github.com/spec/v1 $(sha "$F/w44.lfs")"
+  printf 'bin\000ary 2\n' > "$F/w44.lfs"; release acme/w44 v2 11 "$F/w44.lfs"
+  lfs44() { find ../r44/.git/lfs/objects -type f 2>/dev/null | lines; }
+  N=$(lfs44)
+  check "worktree LFS: pull -n stores no LFS object" \
+    "$(git assetsync pull -n w44.lfs >/dev/null 2>&1; lfs44)" "$N"
+  pullc w44.lfs
+  check "worktree LFS: pulled" "$(sha w44.lfs) $(st)" "$(sha "$F/w44.lfs") "
+fi
 
 # =============================================================================
 echo
