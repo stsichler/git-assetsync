@@ -7707,14 +7707,15 @@ def shows(args):
 
 
 def run(argv):
-    colorp = argparse.ArgumentParser(add_help=False)
+    # the parents of the commands: Parser like the commands (typing of parents)
+    colorp = Parser(add_help=False)
     colorp.add_argument("--color", nargs="?", const="always", default="auto", metavar="WHEN",
                         choices=["always", "never", "auto"],
                         help="colored output: always, never or auto (default)")
-    remotep = argparse.ArgumentParser(add_help=False)
+    remotep = Parser(add_help=False)
     remotep.add_argument("--remote", action="store_true",
                          help="ignore mappings (source map) this once, use the upstream URL")
-    worktreep = argparse.ArgumentParser(add_help=False)
+    worktreep = Parser(add_help=False)
     worktreep.add_argument("-W", "--worktree", action="store_true",
                            help=f"change {REGISTRY} in the working tree only, nothing staged")
 
@@ -7809,7 +7810,7 @@ def run(argv):
             p.add_argument("--quiet", action="store_true",
                            help="show nothing; exit with 1 if there are differences")
 
-    filterp = argparse.ArgumentParser(add_help=False)
+    filterp = Parser(add_help=False)
     g = filterp.add_argument_group("filter steps (applied in the order given)")
     g.add_argument("--extract", action=StepOption, nargs="*", metavar="PATTERN",
                    help="unpack the matching files (default: all), which must be archives "
