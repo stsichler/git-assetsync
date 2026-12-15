@@ -244,10 +244,15 @@ to the file – and what `-W` wrote to the working tree only (`pull`,
 `restore PATH` goes back.
 
 Without a command, `status` runs. `PATH` is a file or a directory (all
-entries below it), relative to the current directory. A path inside a
-directory entry (`third_party/zlib/zlib.h`) stands for that entry in
-`status`, `pull`, `diff`, `difftool` and `verify`; `set`, `restore`, `rm`
-and `unlink` refuse it – they act on whole entries. Options follow the
+entries below it), relative to the current directory. With `*`, `?` or `[`
+it is a pattern, as in [filters](#filters) (quote it): it stands for the
+entries it matches – and the files of directory entries it matches –,
+never for other files; matching none is an error. A path naming an entry
+or file as it is stays a path (`'pages/[id].tsx'`). A file of a directory
+entry (`third_party/zlib/zlib.h`) limits `diff`, `difftool`, `verify` and
+`restore` to it; `status`, `releases` and `set` show the whole entry;
+`pull`, `rm`, `unlink` and `set` with changes refuse it – they act on
+whole entries. Options follow the
 command; its syntax shows all of them, and `git assetsync <command> -h`
 lists them. `--remote` and `--color` are described only under [Common
 options](#common-options).
@@ -505,8 +510,9 @@ see above); an entry the layer below hasn't goes with its files. So
 pending, `pull` takes it; to undo it, see `git diff .git-assetsync`. With
 another source or other assets selected, the entry is not synced, as after
 `set`. Files of yours stay. Nothing newer is pulled (that does `pull
---overwrite`). A committed modification is gone with `restore -SW` and a
-commit:
+--overwrite`). Single files of a directory entry: only while it is synced
+as in the layer below, else restore it as a whole. A committed
+modification is gone with `restore -SW` and a commit:
 
 ```sh
 git assetsync restore -SW lib/data.bin

@@ -1988,7 +1988,7 @@ check "filter changed: no download (cache)" "$(downloads)" "0"
 check "set: a path in a directory entry shows the entry" "$(git assetsync set lib/zlib/include | cut -d' ' -f1-4)" \
   "git assetsync set lib/zlib/"
 check "set: ... but changes only the whole entry" "$(git assetsync set lib/zlib/include --no-filter 2>&1)" \
-  "error: 'lib/zlib/include' is part of the directory entry lib/zlib/ - only the entry as a whole can be changed"
+  "error: 'lib/zlib/include' is in the directory entry 'lib/zlib/' - give 'lib/zlib' (the whole entry)"
 check "set --no-filter" "$(git assetsync set lib/zlib --no-filter; reg dir.lib/zlib.filter)" \
   "lib/zlib/: filter zh -> (none)
 .git-assetsync staged - pending until pull (use \"git assetsync pull -n <path>...\" to see what it would do, \"git assetsync diff --upstream <path>...\" the differences)"
@@ -3294,15 +3294,47 @@ git commit -qam "base not available"
 check "restore: base not available" \
   "$(git assetsync restore f.txt 2>&1 | grep -c "error: f.txt: its synced version is not available (.*) - get it again with 'git assetsync pull --overwrite f.txt'")" "1"
 git reset -q --hard HEAD~1
-check "restore: a path inside a directory entry" "$(git assetsync restore d/a.txt 2>&1)" \
-  "error: 'd/a.txt' is part of the directory entry d/ - only the entry as a whole can be changed"
-check "... nor unlink, set" "$(rc git assetsync unlink d/sub) $(rc git assetsync set d/a.txt --no-filter)" "2 2"
-# a path inside a directory entry selects it for status, diff, verify, pull
-echo x > d/a.txt
+check "unlink, set, pull, rm: a path inside a directory entry refused" \
+  "$(rc git assetsync unlink d/sub) $(rc git assetsync set d/a.txt --no-filter) $(git assetsync pull d/a.txt 2>&1) $(rc git assetsync rm d/a.txt)" \
+  "2 2 error: 'd/a.txt' is in the directory entry 'd/' - give 'd' (the whole entry) 2"
+# a file of a directory entry: status shows the entry, diff/verify/restore take only that file
+echo x > d/a.txt; echo y > d/sub/b.txt
 check "status: a path inside a directory entry" "$(git assetsync status -s d/sub/b.txt)" "  M d/"
-check "diff: a path inside a directory entry" "$(git assetsync diff d/a.txt -- --stat | head -1 | cut -d'|' -f1 | tr -d ' ')" "d/a.txt"
+check "diff: only the files given" "$(git assetsync diff d/sub -- --stat | head -2 | cut -d'|' -f1 | oneline)" " d/sub/b.txt   1 file changed, 1 insertion(+), 1 deletion(-) "
 check "verify: a path inside a directory entry" "$(git assetsync verify d/a.txt)" "d/: verified (v1)"
-check "pull: a path inside a directory entry" "$(git assetsync pull d/a.txt d/sub 2>&1 | grep -c "^error: d/: local modifications NOT ALLOWED")" "1"
+check "restore: only the file given" "$(git assetsync restore d/a.txt | tail -1; git status --porcelain d | oneline)" \
+  "d/a.txt: restored (acme/rs v1)
+ M d/sub/b.txt "
+echo mine > d/mine.txt
+check "restore: not one of its files" "$(git assetsync restore d/mine.txt 2>&1)" \
+  "error: 'd/mine.txt' is not synced (in the directory entry 'd/', but not one of its files)"
+rm d/mine.txt
+git add d/sub/b.txt
+check "restore -S: only the file given, from HEAD" "$(git assetsync restore -S d/sub; git status --porcelain d | oneline)" \
+  "d/sub: restored in the index (acme/rs v1)
+ M d/sub/b.txt "
+git config -f .git-assetsync dir.d.synced v0
+check "restore: a file of an entry synced otherwise" "$(git assetsync restore d/sub/b.txt 2>&1)" \
+  "error: d/: synced otherwise than in the index - restore d/ as a whole"
+git checkout -q .git-assetsync
+# patterns: entries and files of directory entries they match, never other files
+check "pattern: entries and files in directories" "$(git assetsync status -s '*.txt'; git assetsync diff '*.txt' -- --name-only)" \
+  "  M d/
+d/sub/b.txt"
+check "pattern: relative to the current directory" "$(cd d && git assetsync diff 'sub/*' -- --name-only; git assetsync status '../f*' | tail -1)" \
+  "d/sub/b.txt
+nothing to pull, 1 file unmodified"
+check "pattern: no match" "$(git assetsync status 'nope*' 2>&1; rc git assetsync status 'nope*')" \
+  "error: pathspec 'nope*' did not match any entry
+2"
+check "pattern: only files in a directory entry, for a command that changes entries" \
+  "$(git assetsync pull 'd/*.txt' 2>&1) $(git assetsync unlink -n 'd*')" \
+  "error: pathspec 'd/*.txt' did not match any entry (matches files in 'd/' - give the whole entry) would unlink d/"
+check "pattern: outside the repository matches nothing" "$(git assetsync status '../*' 2>&1)" \
+  "error: pathspec '../*' did not match any entry"
+addc acme/rs 'x[1].txt' --asset rf.txt
+check "pattern: a path that names an entry as it is is none" "$(git assetsync status -v 'x[1].txt' | grep -c 'x\[1\].txt')" "1"
+quiet git assetsync rm 'x[1].txt' && git commit -qm "rm x[1]"
 quiet git assetsync restore d
 
 

@@ -92,9 +92,10 @@ steps come from the options of filter add / set, in the order given. Downloads a
 ~/.cache/git-assetsync, %LOCALAPPDATA%\\git-assetsync; see cache).
 
 Commands (run inside the repository; without a command: status). PATH may
-be a file or a directory (= all entries below it); a path inside a
-directory entry stands for that entry in status, diff, difftool, verify
-and pull (commands that change entries refuse it). Options follow the
+be a file or a directory (= all entries below it), with * ? [ a pattern
+as in filters (the entries and files of directory entries it matches); a
+file of a directory entry limits diff, difftool, verify and restore to it
+(pull, rm, unlink and set with changes refuse it). Options follow the
 command. No command commits: they change the working tree and stage, and
 you commit - add and pull with a proposed message (like git merge
 --squash: added to .git/SQUASH_MSG, which a plain `git commit` offers; a
@@ -3987,6 +3988,8 @@ class Entry:
     release asset, or the files of a directory taken from release assets
     (files of others may be there too)."""
 
+    only = None     # some files of a directory entry (paths), see select_entries()
+
     def __init__(self, reg, rel):
         self.reg, self.rel = reg, rel
 
@@ -4033,38 +4036,108 @@ class Entry:
         self.reg.set_file(self.rel, name, value)
 
 
-def select_entries(repo, reg, paths, containing=False):
-    """Entries for the given files/directories (all entries if none given).
-    A path inside a directory entry: with containing that entry (commands
-    that look at it or pull it), else an error (commands that change it)."""
+def is_below(rel, top):
+    return rel == top or rel.startswith(top + "/")
+
+
+def names_path(repo, reg, s):
+    """Does a PATH name an entry or an existing file as it is? Then it is
+    no pattern, even with * ? [ (like git: 'pages/[id].tsx')."""
+    path = repo.user_path(s)
+    if os.path.lexists(path):
+        return True
+    try:
+        return repo.rel(path) in reg.files
+    except FsError:           # Windows: another drive
+        return False
+
+
+def pattern_matches(repo, reg, s):
+    """What a PATH with * ? [ matches - a pattern like those of the filters
+    (glob_regex()), relative to the current directory: (the entries,
+    [(directory entry, [paths of those of its files at its base])]). It
+    never looks at files on disk."""
+    pat = s.replace(os.sep, "/")
+    if "/" in pat.rstrip("/"):        # anchored: at the current directory
+        # (outside the repository: '../..', matching nothing)
+        full = Path(os.path.relpath(os.path.join(repo.base, pat), repo.top)).as_posix()
+        rx, root = glob_regex("/" + full + ("/" if pat.endswith("/") else "")), "."
+    else:                             # a name at any depth below it
+        rx, root = glob_regex(pat), repo.rel(repo.base)
+
+    def hit(rel):
+        if root != ".":
+            if not rel.startswith(root + "/"):
+                return False
+            rel = rel[len(root) + 1:]
+        return rx.match(rel) is not None
+    entries = [e for e in reg.entries() if hit(e.shown)]
+    taken = {e.rel for e in entries}
+    files = []
+    for e in reg.entries():
+        if e.is_dir and e.rel not in taken:
+            mine = [p for p in sorted(base_paths(repo, e) or ()) if hit(p)]
+            if mine:
+                files.append((e, mine))
+    return entries, files
+
+
+def select_entries(repo, reg, paths, whole=False):
+    """Entries for the given paths (all entries if none given): an entry, a
+    directory with entries in it, or a file (or directory) in a directory
+    entry - that entry, its `only` naming which of its files; whole: for
+    commands that change entries, which take whole entries only. A path
+    with * ? [ is a pattern (pattern_matches()) for those it matches."""
     if not paths:
         return reg.entries()
-    result = []
+    found = {}                # rel: entry, in the order given
+
+    def take(entry, part=None):
+        if entry.rel not in found:
+            found[entry.rel] = entry
+            entry.only = None if part is None else []
+        e = found[entry.rel]
+        if part is None:
+            e.only = None
+        elif e.only is not None and part not in e.only:
+            e.only.append(part)
     for s in paths:
         if s in reg.files and path_problem(s):     # a broken entry, by its name
-            result.append(Entry(reg, s))
+            take(Entry(reg, s))
+            continue
+        if is_pattern(s) and not names_path(repo, reg, s):
+            entries, files = pattern_matches(repo, reg, s)
+            if not entries and (whole or not files):
+                dirs = ", ".join(f"'{shown(repo, e.shown)}'" for e, _ in files)
+                raise FsError(f"pathspec '{s}' did not match any entry" + (
+                    f" (matches files in {dirs} - give the whole entry)" if files else ""))
+            for e in entries:
+                take(e)
+            for e, mine in files if not whole else []:
+                for p in mine:
+                    take(e, p)
             continue
         rel = repo.rel(repo.user_path(s))
         if rel in reg.files:
-            result.append(Entry(reg, rel))
+            take(Entry(reg, rel))
             continue
         under = [e for e in reg.entries() if rel == "." or e.rel.startswith(rel + "/")]
-        if not under:
-            around = next((e for e in reg.entries() if rel.startswith(e.rel + "/")), None)
-            if around and containing:
-                under = [around]
-            elif around:
-                raise FsError(f"'{rel}' is part of the directory entry {around.shown} - only "
-                              "the entry as a whole can be changed")
-            else:
-                raise FsError(f"'{rel}' is not synced (use 'git assetsync add' to add it)")
-        result += under
-    seen, unique = set(), []
-    for e in result:
-        if e.rel not in seen:
-            seen.add(e.rel)
-            unique.append(e)
-    return unique
+        if under:
+            for e in under:
+                take(e)
+            continue
+        around = next((e for e in reg.entries() if rel.startswith(e.rel + "/")), None)
+        if not around:
+            raise FsError(f"'{rel}' is not synced (use 'git assetsync add' to add it)")
+        if whole:
+            raise FsError(f"'{rel}' is in the directory entry '{shown(repo, around.shown)}' - "
+                          f"give '{shown(repo, around.rel)}' (the whole entry)")
+        mine = base_paths(repo, around)     # (not in this clone: not checked)
+        if mine is not None and not any(is_below(p, rel) for p in mine):
+            raise FsError(f"'{rel}' is not synced (in the directory entry "
+                          f"'{shown(repo, around.shown)}', but not one of its files)")
+        take(around, rel)
+    return list(found.values())
 
 
 # --------------------------------------------------------------------------
@@ -4723,7 +4796,7 @@ def cmd_status(ctx, repo, args):
     """Like `git status`: exit code 0 unless --exit-code (1 = something to
     pull or a file modified) or an error (2)."""
     reg = Registry(repo)
-    entries = select_entries(repo, reg, args.paths, containing=True)
+    entries = select_entries(repo, reg, args.paths)
     prefetch_files(repo, entries)
     if not entries:
         if not args.short:
@@ -5190,14 +5263,18 @@ def diff_items(ctx, repo, reg, args):
     rc, raw, upstream = EXIT_OK, [], []
     keep = ExitStack()        # with --upstream: the filtered files, stored for all at once
 
-    def differing(entry, st, other):
-        # files the same on both sides aren't shown: not read (LFS) at all
+    def differing(entry, st, other, only):
+        # files the same on both sides aren't shown: not read (LFS) at all;
+        # only: those of the files given (see select_entries)
         base = base_files(repo, entry) or []
+        if only is not None:
+            base, other = ([i for i in items if any(is_below(i[2], o) for o in only)]
+                           for items in (base, other))
         same = set(base) & set(other)
         if set(base) != same or set(other) != same:
             raw.append((entry, st, [i for i in base if i not in same],
                         [i for i in other if i not in same]))
-    entries = select_entries(repo, reg, args.paths, containing=True)
+    entries = select_entries(repo, reg, args.paths)
     prefetch_files(repo, entries)
     for entry in entries:
         st = evaluate(ctx, repo, entry)
@@ -5222,7 +5299,7 @@ def diff_items(ctx, repo, reg, args):
                     ensure_base(repo, src.reg, src)
                 paths = base_paths(repo, src) or set()
                 differing(src, dc_replace(st, entry=src),      # named as staged
-                          [i for i in repo.index_items(entry.rel) if i[2] in paths])
+                          [i for i in repo.index_items(entry.rel) if i[2] in paths], entry.only)
                 continue
             if args.upstream:
                 for w in st.warnings:
@@ -5233,13 +5310,14 @@ def diff_items(ctx, repo, reg, args):
                 continue
             # its files (in a directory, not others'), as git add would store them
             differing(entry, st, [(m, o, p) for p, (m, o)
-                                  in repo.worktree_items(base_paths(repo, entry) or set()).items()])
+                                  in repo.worktree_items(base_paths(repo, entry) or set()).items()],
+                      entry.only)
         except FsError as e:
             error(entry_error(entry, e))
             rc = EXIT_ERROR
     with keep:
         for (entry, st, _), other in zip(upstream, stored_items(repo, [f for _, _, f in upstream])):
-            differing(entry, st, other)
+            differing(entry, st, other, entry.only)
     repo.lfs_pointers(o for _, _, b, other in raw for _, o, _ in b + other)   # all at once
     groups = []
     for entry, st, base, other in raw:
@@ -5837,7 +5915,7 @@ def cmd_pull(ctx, repo, args):
     if args.all:
         entries = reg.entries()
     elif args.paths:
-        entries = select_entries(repo, reg, args.paths, containing=True)
+        entries = select_entries(repo, reg, args.paths, whole=True)
     else:
         raise FsError("specify file(s) or --all")
     prefetch_files(repo, entries)     # each pull changes only its own files
@@ -6292,7 +6370,7 @@ def cmd_set(ctx, repo, args):
         raise FsError("--type goes with --source (the type of a source: 'git assetsync "
                       "source set NAME --type ...')")
     reg = Registry(repo)
-    entries = select_entries(repo, reg, args.paths, containing=not change)
+    entries = select_entries(repo, reg, args.paths, whole=change)
     if not change:
         rc = EXIT_OK
         for e in entries:
@@ -6502,11 +6580,17 @@ def verify_compare(repo, entry, release, items, keeps):
         with repo.real():     # its files are stored there (cmd_verify)
             repo.keep_tree(release_tree(repo, entry.rel, items))
         return verified
-    if items_match_base(repo, st, items):
+    drop = set()
+    if entry.only is not None:          # some files of a directory: those
+        def given(p):
+            return any(is_below(p, o) for o in entry.only)
+        items = [i for i in items if given(i[2])]
+        drop = {p for _, _, p in base_files(repo, entry) or [] if not given(p)}
+    if items_match_base(repo, st, items, drop):
         return verified
     if not entry.is_dir:
         return False, differs
-    base = {p: (m, o) for m, o, p in base_files(repo, entry) or []}
+    base = {p: (m, o) for m, o, p in base_files(repo, entry) or [] if p not in drop}
     new = {p: (m, o) for m, o, p in items}
     changes = [f"\t{'A' if p not in base else 'D' if p not in new else 'M'}\t{p[len(entry.rel) + 1:]}"
                for p in sorted(set(base) | set(new)) if base.get(p) != new.get(p)]
@@ -6521,7 +6605,7 @@ def cmd_verify(ctx, repo, args):
     directory's base it gets again, which is kept."""
     reg = Registry(repo)
     rc = EXIT_OK
-    entries = select_entries(repo, reg, args.paths, containing=True)
+    entries = select_entries(repo, reg, args.paths)
     if not entries:
         print(f"no synced files ({REGISTRY} not found or empty)")
     results = []              # (entry, (ok, text) | FsError | (release, files, keeps))
@@ -6646,7 +6730,7 @@ def cmd_entry_releases(ctx, repo, args):
     """releases [PATH...]: per entry the releases its selection lets it take
     (marked as by source releases), with --assets the assets it takes."""
     reg, warned, selected, rc = Registry(repo), set(), {}, EXIT_OK
-    entries = select_entries(repo, reg, args.paths, containing=True)
+    entries = select_entries(repo, reg, args.paths)
     if not entries:
         print(f"no synced files ({REGISTRY} not found or empty)")
     for i, e in enumerate(entries):
@@ -6774,17 +6858,19 @@ def restore_plan(repo, entry, sources, staged, index):
     (base items of the source, what the side has now at those paths, the
     files of others to write [(mode, id, path)], the paths to delete)},
     the blobs to look at more closely - those differing). index: the
-    index's items."""
+    index's items. Some files of a directory (entry.only): those only."""
+    def given(p):
+        return entry.only is None or any(is_below(p, o) for o in entry.only)
     plan = {}
     for side, src in sources.items():
         lower = "head" if side == "index" or staged else "index"
         mine = entry if side == "worktree" else layer_entry(repo, entry, "index")
-        base = (base_files(repo, src) or []) if src is not None else []
+        base = [i for i in base_files(repo, src) or [] if given(i[2])] if src is not None else []
         paths = {p for _, _, p in base}
         rest = set()
         if mine is not None:        # the files it has from its release there
-            rest = ({p for _, _, p in base_files(repo, mine) or []} if entry.is_dir
-                    else {entry.rel}) - paths
+            rest = {p for p in ({p for _, _, p in base_files(repo, mine) or []} if entry.is_dir
+                                else {entry.rel}) if given(p)} - paths
         below = below_files(repo, entry, lower, rest, index)
         if side == "index":
             have = {p: (m, o) for m, o, p in index if p in paths | rest}
@@ -6894,6 +6980,15 @@ def cmd_restore(ctx, repo, args):
             # the bases needed: of the sources, and of the entries in the layers restored
             mine = ([entry] if worktree else []) + \
                 ([layer_entry(repo, entry, "index")] if args.staged else [])
+            if entry.only is not None and any(
+                    src is None or e is not None and synced_ops(e, src)
+                    for src, e in zip([sources[s] for s in ("worktree", "index") if s in sources],
+                                      mine)):
+                # (its files from that base would not be the entry's)
+                where = "HEAD" if args.staged else "the index"
+                raise FsError((f"not in {where}" if any(s is None for s in sources.values())
+                               else f"synced otherwise than in {where}")
+                              + f" - restore {path_arg(repo, entry.shown)} as a whole")
             for e in list(sources.values()) + mine:
                 if e is not None and e.is_dir and e.blob:
                     ensure_base(repo, e.reg, e)
@@ -6969,10 +7064,11 @@ def cmd_restore(ctx, repo, args):
         what = {("index",): "restored in the index", ("worktree",): "restored",
                 ("index", "worktree"): "restored and staged"}.get(tuple(sorted(sides)))
         src = sources.get("worktree") or sources.get("index")
+        name = entry.shown if entry.only is None else ", ".join(entry.only)
         if what:
-            print(f"{entry.shown}: {paint(what, 'green')} ({entry.name} {src.synced})")
+            print(f"{name}: {paint(what, 'green')} ({entry.name} {src.synced})")
         else:
-            print(f"{entry.shown}: nothing to restore")
+            print(f"{name}: nothing to restore")
     reg.finish(stage=False)
     write_staged(repo, staged_ops + unused_staged_sources(repo, unstaged_entries))
     return rc
@@ -6980,7 +7076,7 @@ def cmd_restore(ctx, repo, args):
 
 def cmd_unlink(ctx, repo, args):
     reg = Registry(repo)
-    for entry in select_entries(repo, reg, args.paths):
+    for entry in select_entries(repo, reg, args.paths, whole=True):
         if args.dry_run:
             print(f"would unlink {entry.shown}")
             continue
@@ -7018,7 +7114,7 @@ def cmd_rm(ctx, repo, args):
     stay. Refused for all if one has uncommitted changes (also untracked
     files), unless -f; committed modifications don't count."""
     reg = Registry(repo)
-    entries = select_entries(repo, reg, args.paths)
+    entries = select_entries(repo, reg, args.paths, whole=True)
     own = {}
     for entry in entries:
         problem = path_problem(entry.rel)
