@@ -491,7 +491,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 REGISTRY = ".git-assetsync"
 REGISTRY_STAGED = (f'{REGISTRY} staged (use "git assetsync status" to see what changes, '
                    '"git assetsync pull <file>..." to update)')
