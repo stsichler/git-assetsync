@@ -93,10 +93,10 @@ steps come from the options of filter add / set, in the order given. Downloads a
 
 Commands (run inside the repository; without a command: status). PATH may
 be a file or a directory (= all entries below it), with * ? [ a pattern
-as in filters (the entries and files of directory entries it matches); a
-file of a directory entry limits diff, difftool, verify and restore to it
-(pull, rm, unlink and set with changes refuse it). Options follow the
-command. No command commits: they change the working tree and stage, and
+as in the shell, '**/' for any depth (the entries and files of directory
+entries it matches); a file of a directory entry limits diff, difftool,
+verify and restore to it (pull, rm, unlink and set with changes refuse
+it). Options follow the command. No command commits: they change the working tree and stage, and
 you commit - add and pull with a proposed message (like git merge
 --squash: added to .git/SQUASH_MSG, which a plain `git commit` offers; a
 copy of it all in .git/ASSETSYNC_MSG). HEAD, the index and the working
@@ -4053,23 +4053,17 @@ def names_path(repo, reg, s):
 
 
 def pattern_matches(repo, reg, s):
-    """What a PATH with * ? [ matches - a pattern like those of the filters
-    (glob_regex()), relative to the current directory: (the entries,
-    [(directory entry, [paths of those of its files at its base])]). It
-    never looks at files on disk."""
+    """What a PATH with * ? [ matches - a pattern as in the shell, at the
+    current directory: '*' and '?' don't match '/', '**/' any number of
+    directories (glob_regex(), always anchored): (the entries, [(directory
+    entry, [paths of those of its files at its base])]). It never looks at
+    files on disk."""
     pat = s.replace(os.sep, "/")
-    if "/" in pat.rstrip("/"):        # anchored: at the current directory
-        # (outside the repository: '../..', matching nothing)
-        full = Path(os.path.relpath(os.path.join(repo.base, pat), repo.top)).as_posix()
-        rx, root = glob_regex("/" + full + ("/" if pat.endswith("/") else "")), "."
-    else:                             # a name at any depth below it
-        rx, root = glob_regex(pat), repo.rel(repo.base)
+    # (outside the repository: '../..', matching nothing)
+    full = Path(os.path.relpath(os.path.join(repo.base, pat), repo.top)).as_posix()
+    rx = glob_regex("/" + full + ("/" if pat.endswith("/") else ""))
 
     def hit(rel):
-        if root != ".":
-            if not rel.startswith(root + "/"):
-                return False
-            rel = rel[len(root) + 1:]
         return rx.match(rel) is not None
     entries = [e for e in reg.entries() if hit(e.shown)]
     taken = {e.rel for e in entries}

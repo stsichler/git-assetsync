@@ -245,16 +245,16 @@ to the file – and what `-W` wrote to the working tree only (`pull`,
 
 Without a command, `status` runs. `PATH` is a file or a directory (all
 entries below it), relative to the current directory. With `*`, `?` or `[`
-it is a pattern, as in [filters](#filters) (quote it): it stands for the
+it is a pattern, as in the shell (quote it): `*` and `?` don't match `/`,
+`**/` matches any number of directories (`'**/*.h'`). It stands for the
 entries it matches – and the files of directory entries it matches –,
 never for other files; matching none is an error. A path naming an entry
 or file as it is stays a path (`'pages/[id].tsx'`). A file of a directory
 entry (`third_party/zlib/zlib.h`) limits `diff`, `difftool`, `verify` and
 `restore` to it; `status`, `releases` and `set` show the whole entry;
 `pull`, `rm`, `unlink` and `set` with changes refuse it – they act on
-whole entries. Options follow the
-command; its syntax shows all of them, and `git assetsync <command> -h`
-lists them. `--remote` and `--color` are described only under [Common
+whole entries. Options follow the command; its syntax shows all of them,
+and `git assetsync <command> -h` lists them. `--remote` and `--color` are described only under [Common
 options](#common-options).
 
 Two options mean the same everywhere (also in git-filesync):

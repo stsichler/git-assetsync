@@ -3318,9 +3318,11 @@ check "restore: a file of an entry synced otherwise" "$(git assetsync restore d/
   "error: d/: synced otherwise than in the index - restore d/ as a whole"
 git checkout -q .git-assetsync
 # patterns: entries and files of directory entries they match, never other files
-check "pattern: entries and files in directories" "$(git assetsync status -s '*.txt'; git assetsync diff '*.txt' -- --name-only)" \
+check "pattern: entries and files in directories, '**/' at any depth" "$(git assetsync status -s '**/*.txt'; git assetsync diff '**/*.txt' -- --name-only)" \
   "  M d/
 d/sub/b.txt"
+check "pattern: '*' as in the shell - not into directories" "$(git assetsync diff '*.txt' -- --name-only; git assetsync status -v '*.txt' | grep '^	' | oneline)" \
+  "	unmodified: f.txt  (rf.txt from acme/rs, latest release; synced v1) "
 check "pattern: relative to the current directory" "$(cd d && git assetsync diff 'sub/*' -- --name-only; git assetsync status '../f*' | tail -1)" \
   "d/sub/b.txt
 nothing to pull, 1 file unmodified"
