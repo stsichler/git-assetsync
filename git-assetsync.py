@@ -407,22 +407,26 @@ Advanced commands - change entries, sources and filters; set up:
     cache clear [-n]            remove everything
     cache dir                   print its directory (e.g. for CI caching)
 
-    hooks                       the state of the pre-push/post-merge hooks
+    hooks                       the state of the pre-commit/pre-push hooks
                                 (installed, outdated, not installed, a hook
                                 of another tool without our lines)
-    hooks install               install the hooks (or update them):
-                                reminders about new releases, local
-                                modifications, errors; pre-push also warns
+    hooks install               install the hooks (or update them; a
+                                post-merge hook of older versions is
+                                removed). pre-commit warns if a commit
+                                takes errors of the registry, modified or
+                                missing files of an entry (offline):
+                                assetsync.commitCheck = warn | error
+                                (refuses the commit) | off. pre-push warns
                                 if a pushed entry's release isn't on the
                                 platform with these assets (e.g. from a
-                                local folder): assetsync.pushCheck = warn |
-                                error (refuses the push) | off
+                                local folder): assetsync.pushCheck, the
+                                same values
         --force                 add our lines to existing hooks of other
                                 tools, right after the #! line (default:
                                 show the lines to add)
     hooks uninstall             remove them again (only our lines from hooks
                                 of other tools)
-    hook pre-push|post-merge    what the installed hooks run (not for you)
+    hook pre-commit|pre-push    what the installed hooks run (not for you)
 
     Common options:
         --color[=WHEN], --no-color  always, never or auto (default)
@@ -500,25 +504,35 @@ REGISTRY_PENDING_HINT = ('use "git assetsync {pull} -n <path>..." to see what it
                          '"git assetsync diff --upstream <path>..." the differences')
 EXIT_OK, EXIT_PENDING, EXIT_ERROR = 0, 1, 2
 EXIT_PIPE = 141           # output into a closed pipe: like a program ended by SIGPIPE, as git
-EXIT_REFUSED = 3          # hook pre-push: refuse the push (assetsync.pushCheck = error)
+EXIT_REFUSED = 3          # hooks: refuse the commit or push (assetsync.commitCheck/pushCheck = error)
 HOOK_MARKER = "git-assetsync"
-# What the installed hooks run - an interface, so that later versions need no
-# reinstall. Only EXIT_REFUSED blocks a push; any other failure (e.g.
-# git-assetsync not installed) never does. pre-push: the pushed refs on stdin
-# are kept for the commands after these lines (e.g. git lfs pre-push; empty:
-# nothing, so they get EOF, not a blank line); git always passes arguments,
-# run by hand there is nothing to read. Names as in git-filesync's hook, so
-# both blocks can follow each other in one hook.
+# What the installed hooks run - {name: (comment, commands)}, an interface, so
+# that later versions need no reinstall. Only EXIT_REFUSED blocks a commit or
+# push; any other failure (e.g. git-assetsync not installed) never does.
+# pre-push: the pushed refs on stdin are kept for the commands after these
+# lines (e.g. git lfs pre-push; empty: nothing, so they get EOF, not a blank
+# line); git always passes arguments, run by hand there is nothing to read.
+# Names as in git-filesync's hook, so both blocks can follow each other in one
+# hook.
 HOOKS = {
-    "pre-push": "\n".join([
-        'git_assetsync_refs=$([ $# -eq 0 ] || cat)',
-        f'''printf '%s\\n' "$git_assetsync_refs" | git assetsync hook pre-push "$@" || '''
-        f'[ $? -ne {EXIT_REFUSED} ] || exit 1',
-        '[ -z "$git_assetsync_refs" ] || exec <<git_assetsync_refs_end',
-        '$git_assetsync_refs',
-        'git_assetsync_refs_end']),
-    "post-merge": 'git assetsync hook post-merge "$@" </dev/null || true',
+    "pre-commit": (
+        "checks that a commit's synced files are consistent; refuses the commit only "
+        "with assetsync.commitCheck = error",
+        f'git assetsync hook pre-commit </dev/null || [ $? -ne {EXIT_REFUSED} ] || exit 1'),
+    "pre-push": (
+        "checks that the releases of a push are published; refuses the push only with "
+        "assetsync.pushCheck = error",
+        "\n".join([
+            'git_assetsync_refs=$([ $# -eq 0 ] || cat)',
+            f'''printf '%s\\n' "$git_assetsync_refs" | git assetsync hook pre-push "$@" || '''
+            f'[ $? -ne {EXIT_REFUSED} ] || exit 1',
+            '[ -z "$git_assetsync_refs" ] || exec <<git_assetsync_refs_end',
+            '$git_assetsync_refs',
+            'git_assetsync_refs_end'])),
 }
+# hooks of older versions: hooks install / uninstall remove our lines; their
+# hook command still runs, does nothing (until the next hooks install)
+OLD_HOOKS = ("post-merge",)
 REGISTRY_HEADER = ("# git-assetsync: files and directories of this repository that are taken\n"
                    "# from release assets of other projects. Maintained by 'git assetsync';\n"
                    "# synced/digest/blob/tree record what each one comes from.\n")
@@ -4494,6 +4508,32 @@ class Committed:
         return getattr(self.entry, name)
 
 
+def entry_problem(repo, entry):
+    """What is wrong with an entry in the registry itself (nothing asked of
+    the platform); None if nothing."""
+    problem = path_problem(entry.rel)
+    if problem:
+        return (f"{problem} - entry ignored; remove it with "
+                f"'git assetsync unlink {shlex.quote(entry.rel)}'")
+    if entry.reg.kinds.get(entry.rel) == "both":
+        return (f"both a [file] and a [dir] entry in {REGISTRY} - remove it with "
+                f"'git assetsync unlink {path_arg(repo, entry.rel)}' and add it again")
+    others = entry.reg.overlapping(entry.rel, exclude=entry.rel)
+    if others:
+        return f"overlaps with the entry for {', '.join(others)} - entries must not overlap"
+    if not entry.url:
+        return f"incomplete entry in {REGISTRY} (needs a source with url)"
+    try:
+        if entry.filter and entry.filter not in entry.reg.filters:
+            raise FsError(f"filter '{entry.filter}' not found in {REGISTRY} (define it with "
+                          f"'git assetsync filter add {entry.filter} ...')")
+        expand_steps(entry.steps, entry.reg.filters)
+        _ = (entry.asset, entry.exclude_asset)      # their patterns readable
+    except FsError as e:
+        return str(e)
+    return None
+
+
 def evaluate(ctx, repo, entry):
     """State of an entry in three independent respects:
     upstream  - synced assets and filter vs. those of the release the source
@@ -4506,27 +4546,10 @@ def evaluate(ctx, repo, entry):
     local     - working file (directory) vs. the base ('clean' | 'modified'
                 | 'missing')"""
     st = State(entry=entry, rel=entry.rel)
-    problem = path_problem(entry.rel)
-    if problem:
-        st.error = (f"{problem} - entry ignored; remove it with "
-                    f"'git assetsync unlink {shlex.quote(entry.rel)}'")
-        return st
-    if entry.reg.kinds.get(entry.rel) == "both":
-        st.error = (f"both a [file] and a [dir] entry in {REGISTRY} - remove it with "
-                    f"'git assetsync unlink {path_arg(repo, entry.rel)}' and add it again")
-        return st
-    others = entry.reg.overlapping(entry.rel, exclude=entry.rel)
-    if others:
-        st.error = f"overlaps with the entry for {', '.join(others)} - entries must not overlap"
-        return st
-    if not entry.url:
-        st.error = f"incomplete entry in {REGISTRY} (needs a source with url)"
+    st.error = entry_problem(repo, entry)
+    if st.error:
         return st
     try:
-        if entry.filter and entry.filter not in entry.reg.filters:
-            raise FsError(f"filter '{entry.filter}' not found in {REGISTRY} (define it with "
-                          f"'git assetsync filter add {entry.filter} ...')")
-        expand_steps(entry.steps, entry.reg.filters)
         with repo.scratch():      # only looks: nothing stored in the repository
             local_state(repo, st)
     except FsError as e:
@@ -4600,21 +4623,6 @@ def upstream_state(st):
     return None
 
 
-def describe(st):
-    """[(text, style)] one-line summary, used for hook output."""
-    if st.error:
-        return [(f"ERROR: {st.error}", "boldred")]
-    parts = []
-    up = upstream_state(st)
-    if up:
-        parts.append((f"upstream {up[0]} ({up[1]})", "yellow"))
-    if st.missing:
-        parts.append(("MISSING - NOT ALLOWED while it is an entry", "boldred"))
-    if st.modified:
-        parts.append(("local modifications NOT ALLOWED", "boldred"))
-    return parts or [("up to date", "green")]
-
-
 def gone_text(st):
     """How many of the files of a directory's release are missing ('' for
     a [file])."""
@@ -4629,10 +4637,6 @@ def entry_error(entry, e):
 def report_error(st):
     """An entry that couldn't be evaluated (status, pull)."""
     error(f"{st.entry.shown}: {st.error}")
-
-
-def render(parts, stream="out"):
-    return ", ".join(paint(t, s, stream) for t, s in parts)
 
 
 def short_code(st):
@@ -5021,46 +5025,68 @@ def push_check(repo, args):
     return bad
 
 
-def hook_reminders(sts):
-    """Terse notes on stderr about entries needing attention: something to
-    pull, local modifications, missing files, an error."""
-    attention = [st for st in sts if st.error or st.pending or st.modified or st.missing]
-    for st in attention:
-        print(f"assetsync: {paint(st.entry.shown, 'yellow', 'err')}: "
-              f"{render(describe(st), 'err')}", file=sys.stderr)
-    if any(st.pending and not st.unknown for st in attention):
-        print("assetsync: run 'git assetsync pull <file>' to update", file=sys.stderr)
-    if any(st.unknown for st in attention):
-        print("assetsync: see 'git assetsync status' for synced releases not found (pull --all "
-              "leaves such entries alone)", file=sys.stderr)
-    if any(st.modified for st in attention):
-        print("assetsync: see 'git assetsync status' and 'git assetsync diff <file>' for "
-              "local modifications", file=sys.stderr)
-    if any(st.missing for st in attention):
-        print("assetsync: run 'git assetsync restore <file>' to get missing files back",
+def index_problem(repo, entry):
+    """What a commit would take wrong of an entry of the index's registry -
+    its files there against its base: missing or modified; None if nothing,
+    or if it can't be told offline (not synced, a directory's base not in
+    this clone)."""
+    problem = entry_problem(repo, entry)
+    if problem:
+        return problem
+    base = base_files(repo, entry)
+    if not base:
+        return None
+    paths = {p for _, _, p in base}
+    head = head_items(repo, entry, repo.head_entry(entry.rel), paths)
+    index = at_paths(index_items(repo, head, paths), paths)
+    gone = paths - index.keys()
+    if gone:
+        return (f"missing{f' ({len(gone)} of {len(paths)} files)' if entry.is_dir else ''}"
+                " - NOT ALLOWED while it is an entry")
+    if not items_match_base(repo, State(entry=entry, rel=entry.rel), as_items(index)):
+        return "local modifications NOT ALLOWED"
+    return None
+
+
+def commit_check(repo):
+    """pre-commit: what a commit takes - the registry and the files in the
+    index - with errors of the registry, or files of an entry's release
+    modified or missing. Offline: nothing the platform must tell. Reports
+    on stderr; True if something was found."""
+    try:
+        reg = repo.registry("index")
+        entries = reg.entries()
+        prefetch_files(repo, entries)
+        found = [(e.shown, p) for e in entries for p in [index_problem(repo, e)] if p]
+    except FsError as e:
+        found = [(REGISTRY, str(e))]
+    for what, problem in found:
+        print(f"assetsync: {paint(what, 'yellow', 'err')}: {problem}", file=sys.stderr)
+    if found:
+        print("assetsync: see 'git assetsync status' and 'git assetsync diff --cached <path>'",
               file=sys.stderr)
+    return bool(found)
 
 
-def cmd_hook(ctx, repo, args):
-    """Run by the installed hooks (HOOKS): reminders on stderr; pre-push also
-    checks the pushed commits (assetsync.pushCheck = warn | error | off).
-    Exit code EXIT_REFUSED only to refuse a push."""
-    entries = Registry(repo).entries()
-    prefetch_files(repo, entries)
-    hook_reminders([evaluate(ctx, repo, e) for e in entries])
-    if args.name != "pre-push":
-        return EXIT_OK
-    mode = config_get("assetsync.pushCheck").lower() or "warn"
+def cmd_hook(repo, args):
+    """Run by the installed hooks (HOOKS): pre-commit checks what a commit
+    takes (assetsync.commitCheck), pre-push that the releases of the pushed
+    commits are published (assetsync.pushCheck); each warn | error | off.
+    Exit code EXIT_REFUSED only to refuse the commit or push."""
+    what, doing, key = {"pre-commit": ("commit", "committing", "commitCheck"),
+                        "pre-push": ("push", "pushing", "pushCheck")}[args.name]
+    mode = config_get(f"assetsync.{key}").lower() or "warn"
     if mode not in ("warn", "error", "off"):
-        warn(f"assetsync.pushCheck: unknown value '{mode}', using 'warn'")
+        warn(f"assetsync.{key}: unknown value '{mode}', using 'warn'")
         mode = "warn"
-    if mode == "off" or not push_check(repo, args):
+    if mode == "off" or not (commit_check(repo) if what == "commit" else
+                             push_check(repo, args)):
         return EXIT_OK
     if mode == "error":
-        print(paint("assetsync: push refused (assetsync.pushCheck = error)", "boldred", "err"),
+        print(paint(f"assetsync: {what} refused (assetsync.{key} = error)", "boldred", "err"),
               file=sys.stderr)
         return EXIT_REFUSED
-    print("assetsync: pushing anyway (refuse such pushes: git config assetsync.pushCheck error)",
+    print(f"assetsync: {doing} anyway (refuse such {what}s: git config assetsync.{key} error)",
           file=sys.stderr)
     return EXIT_OK
 
@@ -7500,10 +7526,9 @@ def hook_dir(repo, action=None):
     return hookdir, bool(hp)
 
 
-def hook_snippet(cmd):
-    return (f"# {HOOK_MARKER}: reminders about synced files; blocks a push only if "
-            "git-assetsync refuses it\n"
-            f"{cmd}\n")
+def hook_snippet(name):
+    comment, cmd = HOOKS[name]
+    return f"# {HOOK_MARKER}: {comment}\n{cmd}\n"
 
 
 def is_our_hook_line(line):
@@ -7522,7 +7547,7 @@ def hook_plan(name, text):
     no hook): 'new', 'installed' (as it would be written), 'outdated' (our
     lines of an older version), 'other' (a hook of another tool, without our
     lines: then the text with them added right after the #! line)."""
-    snippet = hook_snippet(HOOKS[name])
+    snippet = hook_snippet(name)
     # no 'exit 0' at the end: lines others add (e.g. git lfs) are appended
     fresh = "#!/bin/sh\n" + snippet
     if text is None:
@@ -7561,13 +7586,43 @@ def cmd_hooks(repo, args):
             + " (install with 'git assetsync hooks install')",
             "other": paint("hook of another tool, without our lines", "yellow")
             + " (add them with 'git assetsync hooks install --force')"}[state])
+    for name in OLD_HOOKS:
+        if our_hook_lines(hookdir / name):
+            print(f"{name}: {paint('outdated', 'yellow')} "
+                  "(remove with 'git assetsync hooks install')")
     return EXIT_OK
+
+
+def our_hook_lines(f):
+    """The lines of the hook file f (None: none of ours in it)."""
+    if not f.is_file():
+        return None
+    lines = f.read_bytes().decode("utf-8", "replace").splitlines(keepends=True)
+    return lines if any(is_our_hook_line(ln) for ln in lines) else None
+
+
+def remove_our_lines(f, name, lines, note=""):
+    """Remove our lines from the hook file f: the file if nothing else is in it."""
+    if only_ours(lines):
+        f.unlink()
+        print(f"{name}: {paint('removed', 'green')}{note}")
+    else:
+        f.write_bytes("".join(ln for ln in lines if not is_our_hook_line(ln)).encode("utf-8"))
+        print(f"{name}: {paint('git-assetsync lines removed', 'green')}{note}, rest of hook kept")
+
+
+def remove_old_hooks(hookdir):
+    """Our lines in hooks of older versions (OLD_HOOKS) removed."""
+    for name in OLD_HOOKS:
+        lines = our_hook_lines(hookdir / name)
+        if lines:
+            remove_our_lines(hookdir / name, name, lines, " (no longer used)")
 
 
 def hooks_install(repo, args):
     hookdir, _ = hook_dir(repo, "installing into")
     hookdir.mkdir(parents=True, exist_ok=True)
-    for name, cmd in HOOKS.items():
+    for name in HOOKS:
         f = hookdir / name
         state, new = hook_plan(name, f.read_bytes().decode("utf-8", "replace")
                                if f.exists() else None)
@@ -7575,7 +7630,7 @@ def hooks_install(repo, args):
             where = (" (first: commands after them that read the pushed refs, like git lfs "
                      "pre-push, still get them)" if name == "pre-push" else "")
             print(f"{name}: {paint('hook exists', 'yellow')}, add these lines to "
-                  f"{f}{where}:\n{hook_snippet(cmd)}"
+                  f"{f}{where}:\n{hook_snippet(name)}"
                   "(or run 'git assetsync hooks install --force' to add them)")
             continue
         if state == "installed":
@@ -7586,6 +7641,7 @@ def hooks_install(repo, args):
             f.chmod(0o755)
         print(f"{name}: " + paint({"new": "installed", "outdated": "updated",
                                    "other": "lines added to the existing hook"}[state], "green"))
+    remove_old_hooks(hookdir)
     return EXIT_OK
 
 
@@ -7598,17 +7654,12 @@ def hooks_uninstall(repo, args):
         if not f.is_file():
             print(f"{name}: {paint('not installed', 'dim')}")
             continue
-        lines = f.read_bytes().decode("utf-8", "replace").splitlines(keepends=True)
-        rest = [ln for ln in lines if not is_our_hook_line(ln)]
-        if len(rest) == len(lines):
-            print(f"{name}: {paint('not installed', 'dim')} (existing hook left unchanged)")
-            continue
-        if only_ours(lines):
-            f.unlink()
-            print(f"{name}: {paint('removed', 'green')}")
+        lines = our_hook_lines(f)
+        if lines:
+            remove_our_lines(f, name, lines)
         else:
-            f.write_bytes("".join(rest).encode("utf-8"))
-            print(f"{name}: {paint('git-assetsync lines removed', 'green')}, rest of hook kept")
+            print(f"{name}: {paint('not installed', 'dim')} (existing hook left unchanged)")
+    remove_old_hooks(hookdir)
     return EXIT_OK
 
 
@@ -8193,21 +8244,28 @@ def run(argv):
     actions.add_parser("dir", parents=[colorp], help="print the cache's directory")
 
     p = sub.add_parser("hooks", parents=[colorp],
-                       help="show, install or remove the pre-push/post-merge hooks",
-                       description="Show the state of the pre-push/post-merge hooks of "
-                                   "git-assetsync, install or remove them.")
+                       help="show, install or remove the pre-commit/pre-push hooks",
+                       description="Show the state of the pre-commit/pre-push hooks of "
+                                   "git-assetsync, install or remove them. pre-commit checks "
+                                   "what a commit takes, pre-push that the releases of a push "
+                                   "are published.")
     actions = p.add_subparsers(dest="action", metavar="ACTION")
-    a = actions.add_parser("install", parents=[colorp], help="install the hooks, or update them",
-                           description="Install the pre-push/post-merge hooks of "
-                                       "git-assetsync, or update them.")
+    a = actions.add_parser("install", parents=[colorp],
+                           help="install the hooks, or update them (removes the post-merge "
+                                "hook of older versions)",
+                           description="Install the pre-commit/pre-push hooks of git-assetsync, "
+                                       "or update them; removes the post-merge hook of older "
+                                       "versions.")
     a.add_argument("--force", action="store_true",
                    help="add our lines to existing hooks of other tools (right after the #! line)")
     actions.add_parser("uninstall", parents=[colorp],
                        help="remove the hooks (only our lines from hooks of other tools)")
-    # what the installed hooks run - not in the list (hooks is for people)
+    # what the installed hooks run - not in the list (hooks is for people);
+    # OLD_HOOKS: do nothing
     p = sub.add_parser("hook", parents=[colorp], help=argparse.SUPPRESS,
                        description="Run the checks of an installed hook (called by the hooks).")
-    p.add_argument("name", choices=list(HOOKS), metavar="|".join(HOOKS), help="the hook")
+    p.add_argument("name", choices=list(HOOKS) + list(OLD_HOOKS), metavar="|".join(HOOKS),
+                   help="the hook")
     p.add_argument("hook_args", nargs=argparse.REMAINDER, metavar="ARG", help="the hook's arguments")
     describe_commands(ap)
     sub.help = argparse.SUPPRESS      # the grouped list (MainParser) instead of argparse's
@@ -8231,6 +8289,8 @@ def run(argv):
     if not args.cmd:
         args = ap.parse_args(["status"])
     args.extra = extra
+    if args.cmd == "hook" and args.name in OLD_HOOKS:   # until the next hooks install
+        return EXIT_OK
     # commands that only look stop when nobody reads their output any more
     PipeGuard.stop = only_looks(args)
     repo = None
@@ -8252,12 +8312,13 @@ def run(argv):
             raise FsError("not inside a Git working tree")
         if args.cmd == "hooks":
             return cmd_hooks(repo, args)
-        if args.cmd == "hook":
-            args.no_fetch = args.name == "post-merge"    # pre-push: online anyway
-        ctx = Context(args)
-        if args.cmd in ("status", "hook", "diff", "difftool", "releases"):   # they only look
+        if args.cmd == "hook":        # only looks
             with repo.scratch():
-                return {"status": cmd_status, "hook": cmd_hook, "diff": cmd_diff,
+                return cmd_hook(repo, args)
+        ctx = Context(args)
+        if args.cmd in ("status", "diff", "difftool", "releases"):   # they only look
+            with repo.scratch():
+                return {"status": cmd_status, "diff": cmd_diff,
                         "difftool": cmd_difftool, "releases": cmd_entry_releases}[args.cmd](
                             ctx, repo, args)
         command = cmd_trust if args.cmd == "filter" and args.action == "trust" else {

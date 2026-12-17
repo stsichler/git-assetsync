@@ -109,7 +109,7 @@ commit that says what it brings.
 - A download cache, cleaned up automatically
 - Local folders as releases (`source map`), to test a build before
   publishing it; the pre-push hook warns about releases not published yet
-- Colored output, reminder hooks, CI-friendly exit codes
+- Colored output, commit and push checks, CI-friendly exit codes
 - One Python script, standard library only
 
 ## Installation
@@ -222,7 +222,7 @@ Advanced commands:
 | `filter trust [NAME…]` | list the filters that run commands; trust them in this repository |
 | `verify [PATH…]` | filter the synced assets again: are the entries reproducible? |
 | `cache [ACTION]` | the download cache: show, list, prune, clear |
-| `hooks [install\|uninstall]` | reminders after merges and before pushes; check that pushed releases are published |
+| `hooks [install\|uninstall]` | hooks that check commits and that pushed releases are published |
 
 `git assetsync <command> -h` lists a command's options; the
 **[manual](MANUAL.md)** describes everything in detail.

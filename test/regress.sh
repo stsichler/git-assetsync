@@ -1469,53 +1469,93 @@ section "13. Hooks and colors"
 # =============================================================================
 cd "$T/r12"
 check "hooks: not installed" "$(git assetsync hooks | oneline)" \
-  "pre-push: not installed (install with 'git assetsync hooks install') post-merge: not installed (install with 'git assetsync hooks install') "
-check "hooks install" "$(git assetsync hooks install | oneline)" "pre-push: installed post-merge: installed "
-check "hooks: installed" "$(git assetsync hooks | oneline)" "pre-push: installed post-merge: installed "
-check "hook runs 'hook post-merge'" "$(grep -c '^git assetsync hook post-merge "\$@" </dev/null || true$' .git/hooks/post-merge)" "1"
-check "hook: nothing to report" "$(sh .git/hooks/post-merge 2>&1 | head -1)" ""
+  "pre-commit: not installed (install with 'git assetsync hooks install') pre-push: not installed (install with 'git assetsync hooks install') "
+check "hooks install" "$(git assetsync hooks install | oneline)" "pre-commit: installed pre-push: installed "
+check "hooks: installed" "$(git assetsync hooks | oneline)" "pre-commit: installed pre-push: installed "
+check "hook runs 'hook pre-commit'" "$(grep -c '^git assetsync hook pre-commit </dev/null || \[ \$? -ne 3 \] || exit 1$' .git/hooks/pre-commit)" "1"
+# pre-commit: what a commit takes - the index, not the working tree
+check "pre-commit: nothing to report" "$(sh .git/hooks/pre-commit 2>&1)" ""
 echo changed > dr.txt
-check "hook output" "$(sh .git/hooks/post-merge 2>&1 | head -1)" \
-  "assetsync: dr.txt: local modifications NOT ALLOWED"
+check "pre-commit: modifications not staged: quiet" "$(sh .git/hooks/pre-commit 2>&1)" ""
+git add dr.txt
+check "pre-commit: staged modifications" "$(sh .git/hooks/pre-commit 2>&1 | oneline) $(rc sh .git/hooks/pre-commit)" \
+  "assetsync: dr.txt: local modifications NOT ALLOWED assetsync: see 'git assetsync status' and 'git assetsync diff --cached <path>' assetsync: committing anyway (refuse such commits: git config assetsync.commitCheck error)  0"
+git config assetsync.commitCheck error
+check "pre-commit: error refuses the commit" "$(git commit -qm x 2>&1 | tail -1) $(git log -1 --format=%s | cut -c1-3)" \
+  "assetsync: commit refused (assetsync.commitCheck = error) [as"
+git reset -q
+check "pre-commit: git commit -a: checks what it takes" "$(rc git commit -qam x) $(git log -1 --format=%s | cut -c1-3)" "1 [as"
 git checkout -q dr.txt
-check "pre-push hook sees new releases" "$(sh .git/hooks/pre-push 2>&1 | head -1)" \
-  "assetsync: dr.txt: upstream pending (v1 -> v2)"
+git rm -q --cached dr.txt
+check "pre-commit: staged deletion: missing" "$(sh .git/hooks/pre-commit 2>&1 | head -1)" \
+  "assetsync: dr.txt: missing - NOT ALLOWED while it is an entry"
+git reset -q
+printf '[file "x.txt"]\n\tsource = nosuch\n' >> .git-assetsync && git add .git-assetsync
+check "pre-commit: errors of the registry" "$(sh .git/hooks/pre-commit 2>&1 | head -1)" \
+  "assetsync: x.txt: incomplete entry in .git-assetsync (needs a source with url)"
+check "pre-commit: off" "$(git -c assetsync.commitCheck=off assetsync hook pre-commit 2>&1)" ""
+git reset -q && git checkout -q .git-assetsync && git config --unset assetsync.commitCheck
+check "pre-push: quiet when the releases are published (new ones are for status)" \
+  "$(git assetsync status -s) | $(sh .git/hooks/pre-push 2>&1)" "P   dr.txt | "
 check "pre-push hook: exit 0" "$(rc sh .git/hooks/pre-push)" "0"
-check "pre-push hook: git-assetsync missing never blocks" \
-  "$(HOME=$T/nohome sh .git/hooks/pre-push >/dev/null 2>&1; echo $?)" "0"
+check "hooks: git-assetsync missing never blocks" \
+  "$(HOME=$T/nohome sh .git/hooks/pre-push >/dev/null 2>&1; echo $?) $(HOME=$T/nohome sh .git/hooks/pre-commit >/dev/null 2>&1; echo $?)" "0 0"
 check "hooks install: again" "$(git assetsync hooks install | oneline)" \
-  "pre-push: already installed post-merge: already installed "
-check "hooks uninstall" "$(git assetsync hooks uninstall | oneline)" "pre-push: removed post-merge: removed "
+  "pre-commit: already installed pre-push: already installed "
+check "hooks uninstall" "$(git assetsync hooks uninstall | oneline)" "pre-commit: removed pre-push: removed "
+# the post-merge hook of older versions: outdated, removed by install and
+# uninstall; until then it does nothing
+OLD='# git-assetsync: reminders about synced files; blocks a push only if git-assetsync refuses it\ngit assetsync hook post-merge "$@" </dev/null || true\n'
+printf "#!/bin/sh\n$OLD" > .git/hooks/post-merge
+echo changed > dr.txt
+check "old post-merge hook: does nothing" "$(sh .git/hooks/post-merge 2>&1; echo $?)" "0"
+git checkout -q dr.txt
+check "hooks: old post-merge outdated" "$(git assetsync hooks | tail -1)" \
+  "post-merge: outdated (remove with 'git assetsync hooks install')"
+check "hooks install: removes it" "$(git assetsync hooks install | tail -1) $(ls .git/hooks | grep -c '^post-merge$')" \
+  "post-merge: removed (no longer used) 0"
+check "hooks: no post-merge without our lines" "$(git assetsync hooks | grep -c post-merge)" "0"
+quiet git assetsync hooks uninstall
+printf "#!/bin/sh\necho mine\n$OLD" > .git/hooks/post-merge
+check "hooks install: removes our lines, keeps the others'" "$(git assetsync hooks install | tail -1) | $(oneline < .git/hooks/post-merge)" \
+  "post-merge: git-assetsync lines removed (no longer used), rest of hook kept | #!/bin/sh echo mine "
+printf "#!/bin/sh\necho mine\n$OLD" > .git/hooks/post-merge
+check "hooks uninstall: removes them too" "$(git assetsync hooks uninstall | tail -1) | $(oneline < .git/hooks/post-merge)" \
+  "post-merge: git-assetsync lines removed (no longer used), rest of hook kept | #!/bin/sh echo mine "
+check "... then not shown" "$(git assetsync hooks uninstall | oneline)" "pre-commit: not installed pre-push: not installed "
+rm .git/hooks/post-merge
 # our lines as an older version wrote them: updated in place
 printf '#!/bin/sh\necho before\n# git-assetsync: reminders\ngit assetsync hook pre-push "$@" || true\necho after\n' > .git/hooks/pre-push
-check "hooks: outdated" "$(git assetsync hooks | head -1)" "pre-push: outdated (update with 'git assetsync hooks install')"
-check "hooks install: old hook updated" "$(git assetsync hooks install | head -1)" "pre-push: updated"
+check "hooks: outdated" "$(git assetsync hooks | grep '^pre-push')" "pre-push: outdated (update with 'git assetsync hooks install')"
+check "hooks install: old hook updated" "$(git assetsync hooks install | grep '^pre-push')" "pre-push: updated"
 check "... in place" "$(grep -v '^#' .git/hooks/pre-push | oneline)" \
   'echo before git_assetsync_refs=$([ $# -eq 0 ] || cat) printf '"'%s\\n'"' "$git_assetsync_refs" | git assetsync hook pre-push "$@" || [ $? -ne 3 ] || exit 1 [ -z "$git_assetsync_refs" ] || exec <<git_assetsync_refs_end $git_assetsync_refs git_assetsync_refs_end echo after '
 quiet git assetsync hooks uninstall
 check "... uninstall keeps the rest" "$(oneline < .git/hooks/pre-push)" "#!/bin/sh echo before echo after "
 rm .git/hooks/pre-push
 printf '#!/bin/sh\necho mine\n' > .git/hooks/post-merge
+printf '#!/bin/sh\necho mine\n' > .git/hooks/pre-commit
 printf '#!/bin/sh\necho mine\n' > .git/hooks/pre-push
-check "hooks: a hook of another tool" "$(git assetsync hooks | head -1)" \
-  "pre-push: hook of another tool, without our lines (add them with 'git assetsync hooks install --force')"
+check "hooks: a hook of another tool" "$(git assetsync hooks | oneline)" \
+  "pre-commit: hook of another tool, without our lines (add them with 'git assetsync hooks install --force') pre-push: hook of another tool, without our lines (add them with 'git assetsync hooks install --force') "
 git config core.hooksPath .git/hooks
 check "hooks: the directory set by core.hooksPath" "$(git assetsync hooks 2>&1 | head -1 | tr '\\' /)" "hooks directory: $T/r12/.git/hooks (core.hooksPath)"
 git config --unset core.hooksPath
 OUT=$(git assetsync hooks install)
-check "existing hook: not touched" "$(echo "$OUT" | grep -c 'post-merge: hook exists')" "1"
+check "existing hook: not touched" "$(echo "$OUT" | grep -c 'pre-commit: hook exists, add these lines to [^(]*:$')" "1"
 check "existing pre-push hook: lines to add first" "$(echo "$OUT" | grep -c 'pre-push: hook exists, add these lines to .* (first: ')" "1"
 check "... and how to have them added" "$(echo "$OUT" | grep -c "^(or run 'git assetsync hooks install --force' to add them)$")" "2"
+check "... a post-merge hook without our lines: not mentioned, unchanged" "$(echo "$OUT" | grep -c post-merge) $(oneline < .git/hooks/post-merge)" "0 #!/bin/sh echo mine "
 printf '#!/bin/sh\ngit lfs pre-push "$@"\nexec true\n' > .git/hooks/pre-push
 check "hooks install --force" "$(git assetsync hooks install --force | oneline)" \
-  "pre-push: lines added to the existing hook post-merge: lines added to the existing hook "
+  "pre-commit: lines added to the existing hook pre-push: lines added to the existing hook "
 check "... right after the #! line" "$(sed -n 1,3p .git/hooks/pre-push | cut -c1-16 | oneline) $(tail -2 .git/hooks/pre-push | oneline)" \
   "#!/bin/sh # git-assetsync: git_assetsync_re  git lfs pre-push \"\$@\" exec true "
-check "... then: already installed" "$(git assetsync hooks install --force | oneline)" "pre-push: already installed post-merge: already installed "
+check "... then: already installed" "$(git assetsync hooks install --force | oneline)" "pre-commit: already installed pre-push: already installed "
 quiet git assetsync hooks uninstall
-check "... uninstall keeps the others' lines" "$(oneline < .git/hooks/pre-push) $(oneline < .git/hooks/post-merge)" \
-  "#!/bin/sh git lfs pre-push \"\$@\" exec true  #!/bin/sh echo mine "
-rm .git/hooks/pre-push .git/hooks/post-merge
+check "... uninstall keeps the others' lines" "$(oneline < .git/hooks/pre-push) $(oneline < .git/hooks/pre-commit) $(oneline < .git/hooks/post-merge)" \
+  "#!/bin/sh git lfs pre-push \"\$@\" exec true  #!/bin/sh echo mine  #!/bin/sh echo mine "
+rm .git/hooks/pre-push .git/hooks/pre-commit .git/hooks/post-merge
 check "colors: --color=always" "$(git assetsync status -s --color=always | grep -c "$(printf '\033')")" "1"
 check "colors: none in pipes" "$(git assetsync status -s | grep -c "$(printf '\033')")" "0"
 P=$(git assetsync status -s | awk '{print $NF}')
@@ -2905,7 +2945,6 @@ check "synced release not in the folder: pending, said" \
   "P   t.bin | pending:    t.bin  (v4 -> v3, synced release not found, local folder) warning: ... - if the folder is behind, update it (or use --remote); else 'git assetsync pull t.bin' takes v3 "
 check "... pull --all leaves it" "$(git assetsync pull --all 2>&1 | oneline) $(reg file.t.bin.synced)" \
   "warning: t.bin: synced release v4 not found - left out (see 'git assetsync status')  v4"
-check "... hooks don't say pull" "$(git assetsync hook pre-push </dev/null 2>&1 | grep -c 'pull <file>') $(git assetsync hook pre-push </dev/null 2>&1 | grep -c 'synced releases not found')" "0 1"
 pullc t.bin
 check "... pull PATH takes the folder's" "$(reg file.t.bin.synced) $(git assetsync status -s)" "v3 "
 # a source given by name
@@ -3728,7 +3767,7 @@ check "missing (deletion committed): D" "$(st f.txt)" "  D"
 check "... a section of its own" "$(git assetsync status --no-fetch | grep -A3 '^Missing files:' | sed 's/^[[:space:]]*//' | oneline)" \
   'Missing files: (use "git assetsync restore <file>..." to get them back) (use "git assetsync unlink <file>..." to remove their entries) missing:    f.txt  (NOT ALLOWED: still an entry) '
 check "... status --exit-code: 1" "$(rc git assetsync status --no-fetch --exit-code f.txt)" "1"
-check "... the hooks say so" "$(git assetsync hook post-merge 2>&1 | grep -c 'f.txt: MISSING - NOT ALLOWED')" "1"
+check "... pre-commit says so" "$(git assetsync hook pre-commit 2>&1 | grep -c 'f.txt: missing - NOT ALLOWED while it is an entry')" "1"
 check "... pull refused, also with --overwrite" "$(git assetsync pull --overwrite f.txt 2>&1)" \
   "error: f.txt: missing - NOT ALLOWED while it is an entry; get it back with 'git assetsync restore f.txt', or remove the entry with 'git assetsync unlink f.txt'"
 check "... pull --all leaves it out" "$(git assetsync pull --all 2>&1 | grep -c '^warning: f.txt: missing - left out'; git status --porcelain | oneline)" "1"
@@ -4112,7 +4151,10 @@ check "unquoted single pattern" "$(git config -f .git-assetsync file.app.hex.ass
 git config -f .git-assetsync file.app.hex.asset "'app-*.hex"
 check "unbalanced quote: an error" "$(git assetsync status 2>&1 | head -1)" \
   "error: app.hex: cannot read asset = 'app-*.hex: No closing quotation - correct it with 'git assetsync edit'"
-check "... status -v: only that entry" "$(git assetsync status -v --no-fetch 2>&1 | grep -c "'app-\*.hex from acme/hexfw")" "1"
+check "... also offline (status --no-fetch)" "$(git assetsync status --no-fetch 2>&1 | head -1)" \
+  "error: app.hex: cannot read asset = 'app-*.hex: No closing quotation - correct it with 'git assetsync edit'"
+check "... staged: pre-commit says so" "$(git add .git-assetsync; git assetsync hook pre-commit 2>&1 | grep -c "^assetsync: app.hex: cannot read asset = ")" "1"
+git reset -q .git-assetsync
 check "... set --list: an error for it" "$(git assetsync set --list 2>&1 | grep -c '^error: app.hex: ')" "1"
 check "... set: exit code" "$(rc git assetsync set --list)" "2"
 check "... set of something else: not blocked" "$(rc asd set -n app.hex --release v2)" "0"
@@ -4267,7 +4309,7 @@ check "worktree: pull" "$(cat wt.bin) $(st)" "wt 2 "
 check "the main worktree untouched" "$(git -C ../r44 status --porcelain) $(ls ../r44)" " "
 quiet git assetsync hooks install
 check "worktree: hooks in the repository's hooks dir, for all its worktrees" \
-  "$(cd ../r44 && git assetsync hooks | oneline)" "pre-push: installed post-merge: installed "
+  "$(cd ../r44 && git assetsync hooks | oneline)" "pre-commit: installed pre-push: installed "
 quiet git assetsync source map https://github.com/acme/wt "$F"
 check "worktree: source map in the repository's config" \
   "$(git -C ../r44 config --local --get-regexp '^assetsync\.' | lines)" "1"

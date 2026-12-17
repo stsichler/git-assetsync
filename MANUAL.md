@@ -222,7 +222,7 @@ Basic commands – what you need day to day:
 | [`filter trust [NAME…]`](#filter-trust) | list the filters that run commands; trust them in this repository |
 | [`verify [PATH…]`](#verify) | filter the synced assets again: are the entries reproducible? |
 | [`cache [ACTION]`](#cache) | the download cache: show, list, prune, clear |
-| [`hooks [install\|uninstall]`](#hooks) | reminder hooks and the push check |
+| [`hooks [install\|uninstall]`](#hooks) | hooks that check commits and that pushed releases are published |
 
 Commands named like a Git command behave like it (`status`, `pull`,
 `diff`, `difftool`, `restore`, `add`, `rm`, `mv`; `source` lists and
@@ -1057,23 +1057,27 @@ without our lines:
 
 ```console
 $ git assetsync hooks
-pre-push: installed
-post-merge: hook of another tool, without our lines (add them with 'git assetsync hooks install --force')
+pre-commit: installed
+pre-push: hook of another tool, without our lines (add them with 'git assetsync hooks install --force')
 ```
 
-`hooks install` installs or updates two hooks that report on stderr:
+`hooks install` installs or updates them. Older versions also installed
+a `post-merge` hook; `hooks` shows it as `outdated`, `hooks install` and
+`hooks uninstall` remove it. New releases are for [`status`](#status).
 
-- `pre-push` – reminds of new releases, local modifications, missing
-  files and errors before pushing
-- `post-merge` – reminds of local modifications and missing files after
-  `git pull` / `git merge`, offline
+**Commit check:** `pre-commit` reports what a commit would take wrong –
+the registry and the files in the index, not the working tree: errors
+of the registry, and files of an entry's release that are modified or
+missing. It works offline and leaves out what only the platform could
+tell:
 
 ```
-assetsync: bin/tool: upstream pending (v1.0 -> v1.1)
-assetsync: run 'git assetsync pull <file>' to update
+assetsync: bin/tool: local modifications NOT ALLOWED
+assetsync: see 'git assetsync status' and 'git assetsync diff --cached <path>'
+assetsync: committing anyway (refuse such commits: git config assetsync.commitCheck error)
 ```
 
-**Push check:** `pre-push` also reports pushed entries synced from a
+**Push check:** `pre-push` reports pushed entries synced from a
 release that isn't on GitHub or GitLab – typically pulled from a [local
 folder](#source-map) – or whose assets differ from the release there:
 
@@ -1085,28 +1089,29 @@ assetsync: bin/tool: synced from assets of release v1.3 that differ from those o
 Others couldn't pull or verify that state. The check ignores mappings and
 only asks for entries the remote doesn't have yet, so usually no request
 is needed. GitLab and source code archives have no digests; there only
-the tag is checked. Like
-Git with submodules, it only warns by default; `assetsync.pushCheck` sets
-what happens:
+the tag is checked.
 
-| `assetsync.pushCheck` | Effect |
+Like Git with submodules, both only warn by default;
+`assetsync.commitCheck` and `assetsync.pushCheck` set what happens:
+
+| `assetsync.commitCheck`, `assetsync.pushCheck` | Effect |
 |---|---|
-| `warn` (default) | report, push anyway |
-| `error` | report and refuse the push (`git push --no-verify` skips it) |
-| `off` | no check |
+| `warn` (default) | report, commit or push anyway |
+| `error` | report and refuse it (`--no-verify` skips the check) |
+| `off` | no check, no request |
 
 Apart from `error`, the hooks never block – not even if git-assetsync
-fails or is missing, or the platform can't be asked. The hooks run `git
-assetsync hook pre-push` / `hook post-merge` (like `git lfs pre-push`), so
-new versions change what they do without reinstalling.
+fails or is missing, or the platform can't be asked. They run `git
+assetsync hook pre-commit` / `hook pre-push` (like `git lfs pre-push`),
+so new versions change what they do without reinstalling.
 
 Hooks of other tools aren't changed: `hooks install` prints the lines to
 add, or with `--force` adds them right after the `#!` line. In a
 `pre-push` hook they must come first, since the push check reads the
 pushed refs from stdin; they pass them on to the commands after them
-(such as `git lfs pre-push`). `hooks uninstall` removes the hooks, or only
-our lines. With `core.hooksPath` set, the hooks go there (with a warning:
-other repositories may use it).
+(such as `git lfs pre-push`). `hooks uninstall` removes the hooks, or
+only our lines. With `core.hooksPath` set, the hooks go there (with a
+warning: other repositories may use it).
 
 ## Further topics
 
