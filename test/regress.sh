@@ -3332,6 +3332,7 @@ git config -f .git-assetsync file.f.txt.blob 01234567890123456789012345678901234
 git commit -qam "base not available"
 check "restore: base not available" \
   "$(git assetsync restore f.txt 2>&1 | grep -c "error: f.txt: its synced version is not available (.*) - get it again with 'git assetsync pull --overwrite f.txt'")" "1"
+check "pre-commit: base not available: left out, not modified" "$(git assetsync hook pre-commit 2>&1)" ""
 git reset -q --hard HEAD~1
 check "unlink, set, pull, rm: a path inside a directory entry refused" \
   "$(rc git assetsync unlink d/sub) $(rc git assetsync set d/a.txt --no-filter) $(git assetsync pull d/a.txt 2>&1) $(rc git assetsync rm d/a.txt)" \
@@ -3344,6 +3345,7 @@ check "verify: a path inside a directory entry" "$(git assetsync verify d/a.txt)
 check "restore: only the file given" "$(git assetsync restore d/a.txt | tail -1; git status --porcelain d | oneline)" \
   "d/a.txt: restored (acme/rs v1)
  M d/sub/b.txt "
+check "diff --exit-code: only the files given" "$(rc git assetsync diff --exit-code d/a.txt) $(rc git assetsync diff --exit-code d/sub)" "0 1"
 echo mine > d/mine.txt
 check "restore: not one of its files" "$(git assetsync restore d/mine.txt 2>&1)" \
   "error: 'd/mine.txt' is not synced (in the directory entry 'd/', but not one of its files)"
@@ -3356,6 +3358,12 @@ git config -f .git-assetsync dir.d.synced v0
 check "restore: a file of an entry synced otherwise" "$(git assetsync restore d/sub/b.txt 2>&1)" \
   "error: d/: synced otherwise than in the index - restore d/ as a whole"
 git checkout -q .git-assetsync
+quiet git assetsync unlink d
+git show HEAD:.git-assetsync > .git-assetsync     # the entry in the working tree, not in the index
+check "restore -S: a file of an entry not in the index" "$(git assetsync restore -S d/a.txt 2>&1; git diff --cached --name-only | oneline)" \
+  "error: d/: not in the index - restore d/ as a whole
+.git-assetsync "
+git reset -q .git-assetsync && git checkout -q .git-assetsync
 # patterns: entries and files of directory entries they match, never other files
 check "pattern: entries and files in directories, '**/' at any depth" "$(git assetsync status -s '**/*.txt'; git assetsync diff '**/*.txt' -- --name-only)" \
   "  M d/
@@ -3373,6 +3381,13 @@ check "pattern: only files in a directory entry, for a command that changes entr
   "error: pathspec 'd/*.txt' did not match any entry (matches files in 'd/' - give the whole entry) would unlink d/"
 check "pattern: outside the repository matches nothing" "$(git assetsync status '../*' 2>&1)" \
   "error: pathspec '../*' did not match any entry"
+check "pattern: 'd/*' are the files in d, not the entry d" "$(git assetsync unlink -n 'd/*' 2>&1; git assetsync unlink -n 'd*/')" \
+  "error: pathspec 'd/*' did not match any entry (matches files in 'd/' - give the whole entry)
+would unlink d/"
+mkdir -p x && addc acme/rs x/a.txt --asset rf.txt
+check "pattern: entries and files of a directory entry, for a command that changes entries" "$(git assetsync rm -n '*/a.txt' 2>&1)" \
+  "error: pathspec '*/a.txt' also matches files in 'd/' - give the whole entry"
+quiet git assetsync rm x/a.txt && git commit -qm "rm x/a.txt"
 addc acme/rs 'x[1].txt' --asset rf.txt
 check "pattern: a path that names an entry as it is is none" "$(git assetsync status -v 'x[1].txt' | grep -c 'x\[1\].txt')" "1"
 quiet git assetsync rm 'x[1].txt' && git commit -qm "rm x[1]"
@@ -3478,6 +3493,7 @@ check "mv: files of others moved along" "$(git reset -q --hard; git assetsync mv
 git commit -qm mv
 cd "$T" && git clone -q --no-local r31 r31c && cd r31c
 check "clone: not checked" "$(git assetsync status | grep -c "warning: vendor/: which files are those of v3 isn't known in this clone - local modifications not checked ('git assetsync verify vendor/' gets it)")" "1"
+check "clone: a pattern for files in it (not checked, as a path)" "$(rc git assetsync status 'vendor/include/*.h') $(rc git assetsync status vendor/include/a.h)" "0 0"
 check "... verify gets it" "$(git assetsync verify vendor) $(git assetsync status | grep -c 'not checked')" "vendor/: verified (v3) 0"
 cd "$T" && rm -rf r31c && git clone -q --no-local r31 r31c && cd r31c
 echo changed > vendor/include/a.h; echo changed > vendor/README.md

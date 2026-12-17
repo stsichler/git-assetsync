@@ -4002,7 +4002,11 @@ class Entry:
     release asset, or the files of a directory taken from release assets
     (files of others may be there too)."""
 
-    only = None     # some files of a directory entry (paths), see select_entries()
+    # some files of a directory entry (paths), see select_entries() - of this
+    # object only: the entry of another layer (layer_entry()) hasn't it, so
+    # those who look at them pass it on (diff, restore); status and verify
+    # look at the whole entry
+    only = None
 
     def __init__(self, reg, rel):
         self.reg, self.rel = reg, rel
@@ -4054,37 +4058,49 @@ def is_below(rel, top):
     return rel == top or rel.startswith(top + "/")
 
 
+def unresolved_rel(repo, s):
+    """A PATH relative to the repository's top, without resolving it (a
+    pattern can't be: Windows, Python < 3.10); outside it '../..', None on
+    another drive (Windows)."""
+    try:
+        return Path(os.path.relpath(os.path.join(repo.base, s.replace(os.sep, "/")),
+                                    repo.top)).as_posix()
+    except ValueError:
+        return None
+
+
 def names_path(repo, reg, s):
     """Does a PATH name an entry or an existing file as it is? Then it is
     no pattern, even with * ? [ (like git: 'pages/[id].tsx')."""
-    path = repo.user_path(s)
-    if os.path.lexists(path):
-        return True
-    try:
-        return repo.rel(path) in reg.files
-    except FsError:           # Windows: another drive
-        return False
+    return os.path.lexists(repo.base / s) or unresolved_rel(repo, s) in reg.files
 
 
 def pattern_matches(repo, reg, s):
     """What a PATH with * ? [ matches - a pattern as in the shell, at the
     current directory: '*' and '?' don't match '/', '**/' any number of
     directories (glob_regex(), always anchored): (the entries, [(directory
-    entry, [paths of those of its files at its base])]). It never looks at
-    files on disk."""
-    pat = s.replace(os.sep, "/")
+    entry, [paths of those of its files at its base])]). A directory's base
+    not in this clone: its files in the index (as for a path given as it
+    is: not checked). It never looks at files on disk."""
+    full = unresolved_rel(repo, s)
+    if full is None:
+        return [], []
     # (outside the repository: '../..', matching nothing)
-    full = Path(os.path.relpath(os.path.join(repo.base, pat), repo.top)).as_posix()
-    rx = glob_regex("/" + full + ("/" if pat.endswith("/") else ""))
+    rx = glob_regex("/" + full + ("/" if s.endswith(("/", os.sep)) else ""))
 
     def hit(rel):
         return rx.match(rel) is not None
-    entries = [e for e in reg.entries() if hit(e.shown)]
+    # an entry by its path ('d/' only by a pattern ending in '/': 'd/*' are its files)
+    entries = [e for e in reg.entries() if hit(e.rel) or e.is_dir and hit(e.shown)
+               and s.endswith(("/", os.sep))]
     taken = {e.rel for e in entries}
     files = []
     for e in reg.entries():
         if e.is_dir and e.rel not in taken:
-            mine = [p for p in sorted(base_paths(repo, e) or ()) if hit(p)]
+            paths = base_paths(repo, e)
+            if paths is None:
+                paths = {p for _, _, p in repo.index_items(e.rel)}
+            mine = [p for p in sorted(paths) if hit(p)]
             if mine:
                 files.append((e, mine))
     return entries, files
@@ -4115,10 +4131,13 @@ def select_entries(repo, reg, paths, whole=False):
             continue
         if is_pattern(s) and not names_path(repo, reg, s):
             entries, files = pattern_matches(repo, reg, s)
+            dirs = ", ".join(f"'{shown(repo, e.shown)}'" for e, _ in files)
             if not entries and (whole or not files):
-                dirs = ", ".join(f"'{shown(repo, e.shown)}'" for e, _ in files)
                 raise FsError(f"pathspec '{s}' did not match any entry" + (
                     f" (matches files in {dirs} - give the whole entry)" if files else ""))
+            if whole and files:
+                raise FsError(f"pathspec '{s}' also matches files in {dirs} - give the whole "
+                              "entry")
             for e in entries:
                 take(e)
             for e, mine in files if not whole else []:
@@ -5029,7 +5048,7 @@ def index_problem(repo, entry):
     """What a commit would take wrong of an entry of the index's registry -
     its files there against its base: missing or modified; None if nothing,
     or if it can't be told offline (not synced, a directory's base not in
-    this clone)."""
+    this clone or not readable)."""
     problem = entry_problem(repo, entry)
     if problem:
         return problem
@@ -5043,9 +5062,10 @@ def index_problem(repo, entry):
     if gone:
         return (f"missing{f' ({len(gone)} of {len(paths)} files)' if entry.is_dir else ''}"
                 " - NOT ALLOWED while it is an entry")
-    if not items_match_base(repo, State(entry=entry, rel=entry.rel), as_items(index)):
+    st = State(entry=entry, rel=entry.rel)
+    if not items_match_base(repo, st, as_items(index)) and not st.warnings:
         return "local modifications NOT ALLOWED"
-    return None
+    return None           # (its base not available: can't be told, left out)
 
 
 def commit_check(repo):
@@ -7000,15 +7020,16 @@ def cmd_restore(ctx, repo, args):
             # the bases needed: of the sources, and of the entries in the layers restored
             mine = ([entry] if worktree else []) + \
                 ([layer_entry(repo, entry, "index")] if args.staged else [])
+            pairs = list(zip([sources[s] for s in ("worktree", "index") if s in sources], mine))
             if entry.only is not None and any(
-                    src is None or e is not None and synced_ops(e, src)
-                    for src, e in zip([sources[s] for s in ("worktree", "index") if s in sources],
-                                      mine)):
-                # (its files from that base would not be the entry's)
+                    src is None or e is None or synced_ops(e, src) for src, e in pairs):
+                # (its files from that base would not be the entry's; not in
+                # the layer restored: the whole entry would come back)
                 where = "HEAD" if args.staged else "the index"
-                raise FsError((f"not in {where}" if any(s is None for s in sources.values())
-                               else f"synced otherwise than in {where}")
-                              + f" - restore {path_arg(repo, entry.shown)} as a whole")
+                why = (f"not in {where}" if any(src is None for src, _ in pairs) else
+                       "not in the index" if any(e is None for _, e in pairs) else
+                       f"synced otherwise than in {where}")
+                raise FsError(f"{why} - restore {path_arg(repo, entry.shown)} as a whole")
             for e in list(sources.values()) + mine:
                 if e is not None and e.is_dir and e.blob:
                     ensure_base(repo, e.reg, e)
